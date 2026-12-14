@@ -62,7 +62,8 @@ export async function resolveWritePermission({
   baseCwd?: string;
   /** Shows the prompt and saves any grant; "allowed" means an earlier grant covers the path. */
   prompt: (path: string) => Promise<{
-    action: "abort" | "allowed" | "session" | "project" | "global";
+    // FORK(allow-once): "once" lets this write through like any other grant.
+    action: "abort" | "allowed" | "once" | "session" | "project" | "global";
     value: string;
   }>;
 }) {

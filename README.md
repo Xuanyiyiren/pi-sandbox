@@ -258,6 +258,53 @@ entries are used, so an explicit empty array disables that default.
 
 The footer shows a lock indicator while the sandbox is active.
 
+## About this fork
+
+This fork adds one-time approvals to upstream `carderne/pi-sandbox`: allowing a single read or write, and running a single bash command outside the sandbox, as requested in [#50](https://github.com/carderne/pi-sandbox/issues/50).
+
+Code changes that must survive an upstream rebase are tagged `// FORK(<name>): <why>`; run `rg "FORK\("` to list them.
+
+### Allow once
+
+Upstream prompts can only grant a rule, for the session, the project or all projects.
+Allowing one blocked read still leaves the path readable for the rest of the session.
+
+**Change:** permission prompts can offer "Allow once" (key `o`), which lets the current request through and saves nothing.
+
+- Read prompts and write prompts (from the `read`, `write` and `edit` tools) offer it as the first, preselected option, so Enter grants only this request.
+- Domain prompts and access requests keep upstream's options. A sandboxed command reaches the network through the sandbox proxy, which only knows saved grants.
+- A prompt can show detail lines in full under the title; they wrap instead of being truncated.
+
+`permissionOptions()` in `src/ui.ts` lists the options for each prompt kind in display order.
+
+### Run one command outside the sandbox
+
+Upstream cannot run a single command outside the sandbox.
+A command the sandbox blocks can only be retried after granting a path or domain, or after turning off the whole sandbox.
+
+**Change:** the `bash` tool takes an optional `dangerouslyDisableSandbox` flag, as in Claude Code.
+
+- When the model sets it while the sandbox is on, a permission prompt shows the whole command and its working directory, with Abort preselected and Allow once as the only other option.
+- An approved command runs once without the sandbox. An abort, timeout, cancellation or missing UI runs nothing.
+- A flagged command skips the domain pre-check, since the approval covers network access too.
+- Commands without the flag, and every command while the sandbox is off, behave as upstream.
+
+The flag and its handling are in `src/extension.ts` and the prompt is `promptUnsandboxedRun` in `src/ui.ts`.
+
+The tests in `test/unsandboxed-once.test.ts` run against a real sandbox on macOS and on Linux with bwrap.
+
+## How to use this fork
+
+Pi loads the extension from its TypeScript source, so the repository installs directly:
+
+```bash
+pi remove npm:pi-sandbox   # if installed
+pi install git:github.com/Xuanyiyiren/pi-sandbox
+```
+
+To update, run `pi update --extensions`.
+To follow upstream, rebase `main` onto `upstream/main` and push with `--force-with-lease`.
+
 ## Ackowledgements
 Based on code from
 [badlogic/pi-mono](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/examples/extensions/sandbox/index.ts)

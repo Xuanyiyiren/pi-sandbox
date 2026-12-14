@@ -10,6 +10,7 @@ import {
   matchesKey,
   truncateToWidth,
   visibleWidth,
+  wrapTextWithAnsi,
   type Component,
   type TUI,
 } from "@earendil-works/pi-tui";
@@ -23,7 +24,8 @@ import {
 import { allowsAllDomains, domainIsAllowed, matchesPattern } from "./policy.ts";
 import { type SessionAllowances } from "./sandbox-runtime.ts";
 
-export type PermissionChoice = "abort" | "session" | "project" | "global";
+// FORK(allow-once): "once" grants the current request only and saves nothing.
+export type PermissionChoice = "abort" | "once" | "session" | "project" | "global";
 
 export interface PermissionPromptResult {
   /** "allowed": an earlier answer already covers the request, so no prompt was shown. */
@@ -35,7 +37,7 @@ export interface PermissionRequestHooks {
   /** Re-checked when the request reaches the front of the queue; true skips the prompt. */
   isAllowed?: () => boolean;
   /** Saves a grant before the queue moves on, so later requests see it. */
-  apply?: (choice: Exclude<PermissionChoice, "abort">, value: string) => Promise<void>;
+  apply?: (choice: Exclude<PermissionChoice, "abort" | "once">, value: string) => Promise<void>;
 }
 
 interface PromptOption {
@@ -45,6 +47,9 @@ interface PromptOption {
   confirm?: boolean;
   hint?: string;
 }
+
+// FORK(allow-once): only file operations and unsandboxed commands can be approved once.
+type PromptKind = "rule" | "file" | "unsandboxed";
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
@@ -65,11 +70,16 @@ export function permissionPromptRemainingSeconds(deadlineMs: number, nowMs = Dat
   return Math.max(0, Math.ceil((deadlineMs - nowMs) / 1000));
 }
 
-export function permissionOptions(cwd: string): PromptOption[] {
+export function permissionOptions(cwd: string, kind: PromptKind = "rule"): PromptOption[] {
   const { globalPath, projectPath } = getConfigPaths(cwd);
-  return [
+  // FORK(allow-once): file prompts put "Allow once" first; the unsandboxed prompt offers only
+  // Abort and "Allow once", with Abort first so a stray Enter runs nothing.
+  const once: PromptOption = { label: "Allow once", key: "o", action: "once" };
+  const abort: PromptOption = { label: "Abort (keep blocked)", key: "esc", action: "abort" };
+  if (kind === "unsandboxed") return [abort, once];
+  const options: PromptOption[] = [
     { label: "Allow for this session only", key: "s", action: "session" },
-    { label: "Abort (keep blocked)", key: "esc", action: "abort" },
+    abort,
     {
       label: "Allow for this project",
       key: "P",
@@ -85,6 +95,8 @@ export function permissionOptions(cwd: string): PromptOption[] {
       hint: `→ ${globalPath}`,
     },
   ];
+  if (kind === "file") options.unshift(once);
+  return options;
 }
 
 interface PermissionPromptQueue {
@@ -120,6 +132,8 @@ export async function showPermissionPrompt(
   validateValue: (value: string) => string | null,
   timeoutSeconds?: number,
   hooks: PermissionRequestHooks = {},
+  kind: PromptKind = "rule",
+  details: string[] = [],
 ): Promise<PermissionPromptResult> {
   const aborted: PermissionPromptResult = { action: "abort", value: originalValue };
   if (!ctx.hasUI) return aborted;
@@ -151,7 +165,16 @@ export async function showPermissionPrompt(
     // Non-TUI hosts (e.g. rpc) can't render custom components; fall back to a select dialog.
     const result =
       ctx.mode !== undefined && ctx.mode !== "tui"
-        ? await renderPermissionDialog(pi, ctx, title, originalValue, signal, timeoutSeconds)
+        ? await renderPermissionDialog(
+            pi,
+            ctx,
+            title,
+            originalValue,
+            signal,
+            timeoutSeconds,
+            kind,
+            details,
+          )
         : await renderPermissionPrompt(
             pi,
             ctx,
@@ -160,10 +183,14 @@ export async function showPermissionPrompt(
             validateValue,
             signal,
             timeoutSeconds,
+            kind,
+            details,
           );
     // Late or invalid answers grant nothing.
     if (signal.aborted) return aborted;
-    if (result.action === "abort" || result.action === "allowed") return result;
+    // FORK(allow-once): a one-time grant has nothing to save.
+    if (result.action === "abort" || result.action === "allowed" || result.action === "once")
+      return result;
     if (validateValue(result.value) !== null) return aborted;
     await hooks.apply?.(result.action, result.value);
     return result;
@@ -180,10 +207,12 @@ async function renderPermissionDialog(
   title: string,
   originalValue: string,
   signal: AbortSignal,
-  timeoutSeconds?: number,
+  timeoutSeconds: number | undefined,
+  kind: PromptKind,
+  details: string[],
 ): Promise<PermissionPromptResult> {
   pi.events.emit("request-attention", { message: "Sandbox permission required" });
-  const options = permissionOptions(ctx.cwd);
+  const options = permissionOptions(ctx.cwd, kind);
   const labels = options.map((option) =>
     option.hint === undefined ? option.label : `${option.label}  ${option.hint}`,
   );
@@ -194,7 +223,7 @@ async function renderPermissionDialog(
     blockedKind: "permission",
     ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
   };
-  const picked = await ctx.ui.select(title, labels, dialogOptions);
+  const picked = await ctx.ui.select([title, ...details].join("\n"), labels, dialogOptions);
   if (signal.aborted) return { action: "abort", value: originalValue };
   const index = picked === undefined ? -1 : labels.indexOf(picked);
   const option = index === -1 ? undefined : options[index];
@@ -231,12 +260,14 @@ async function renderPermissionPrompt(
   originalValue: string,
   validateValue: (value: string) => string | null,
   signal: AbortSignal,
-  timeoutSeconds?: number,
+  timeoutSeconds: number | undefined,
+  kind: PromptKind,
+  details: string[],
 ): Promise<PermissionPromptResult> {
   pi.events.emit("request-attention", { message: "Sandbox permission required" });
 
   const timeoutMs = permissionPromptTimeoutMs(timeoutSeconds);
-  const options = permissionOptions(ctx.cwd);
+  const options = permissionOptions(ctx.cwd, kind);
   let cleanup = (): void => {};
   try {
     const result = await showPermissionComponent(ctx, title, (tui, theme, done) => {
@@ -279,7 +310,9 @@ async function renderPermissionPrompt(
       signal.addEventListener("abort", onAbort, { once: true });
 
       const selectedOption = (): PromptOption => options[selectedIndex] ?? options[0]!;
-      const isAllowOption = (option: PromptOption): boolean => option.action !== "abort";
+      // FORK(allow-once): only the saved grants have a rule to edit.
+      const isEditableOption = (option: PromptOption): boolean =>
+        option.action !== "abort" && option.action !== "once";
       const updateFocus = (): void => {
         input.focused = componentFocused && editing;
       };
@@ -339,6 +372,10 @@ async function renderPermissionPrompt(
         },
         render(width: number): string[] {
           const lines = [truncateToWidth(theme.fg("warning", title), width)];
+          // FORK(allow-once): details wrap instead of being truncated.
+          for (const detail of details) {
+            lines.push(...wrapTextWithAnsi(detail, Math.max(1, width)));
+          }
           if (remainingSeconds !== undefined) {
             lines.push(
               truncateToWidth(
@@ -358,7 +395,7 @@ async function renderPermissionPrompt(
             const keyHint = theme.fg("accent", `[${option.key}]`);
             let label = option.label;
 
-            if (editing && isSelected && isAllowOption(option)) {
+            if (editing && isSelected && isEditableOption(option)) {
               const separator = " ";
               const inputWidth = Math.max(
                 1,
@@ -377,11 +414,12 @@ async function renderPermissionPrompt(
             }
           }
           lines.push("");
+          // FORK(allow-once): only offer tab edit on an option with a rule to edit.
+          const editHint = isEditableOption(selectedOption()) ? "tab edit, " : "";
+          const enterAction = pendingAction ? "confirm" : "select";
           const footer = editing
             ? "↑↓ navigate, enter confirm, esc reset, ctrl+c cancel"
-            : pendingAction
-              ? "↑↓ navigate, tab edit, enter confirm, esc/ctrl+c cancel"
-              : "↑↓ navigate, tab edit, enter select, esc/ctrl+c cancel";
+            : `↑↓ navigate, ${editHint}enter ${enterAction}, esc/ctrl+c cancel`;
           lines.push(truncateToWidth(theme.fg("dim", footer), width));
           return lines;
         },
@@ -418,7 +456,7 @@ async function renderPermissionPrompt(
             resolve("abort");
             return;
           }
-          if (matchesKey(data, Key.tab) && isAllowOption(selectedOption())) {
+          if (matchesKey(data, Key.tab) && isEditableOption(selectedOption())) {
             beginEditing();
             tui.requestRender();
             return;
@@ -505,6 +543,7 @@ export function promptReadBlock(
     (value) => validRule(value, matchesPattern(path, [value], ctx.cwd), `path "${path}"`),
     timeoutSeconds,
     hooks,
+    "file",
   );
 }
 
@@ -523,6 +562,32 @@ export function promptWriteBlock(
     (value) => validRule(value, matchesPattern(path, [value], ctx.cwd), `path "${path}"`),
     timeoutSeconds,
     hooks,
+    "file",
+  );
+}
+
+// FORK(allow-once): approve a single bash command outside the sandbox.
+/** True only when the user picks "Allow once"; no UI, a timeout or cancellation denies. */
+export async function promptUnsandboxedRun(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  command: string,
+  timeoutSeconds?: number,
+): Promise<boolean> {
+  return (
+    (
+      await showPermissionPrompt(
+        pi,
+        ctx,
+        "⚠️ Run outside the sandbox?",
+        command,
+        () => null,
+        timeoutSeconds,
+        {},
+        "unsandboxed",
+        [...command.split("\n"), `in ${ctx.cwd}`],
+      )
+    ).action === "once"
   );
 }
 

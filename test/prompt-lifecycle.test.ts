@@ -82,6 +82,28 @@ test("prompts report blocked permission status through Pi", { timeout: 2000 }, a
   assert.equal(f.active.length, 0);
 });
 
+// FORK(allow-once): Enter must not grant a rule or run a command outside the sandbox.
+test("Enter allows only the current file read or write", { timeout: 2000 }, async (t) => {
+  const f = fixture(t);
+  for (const prompt of [prompts.promptReadBlock, prompts.promptWriteBlock]) {
+    const pending = prompt(f.pi, f.ctx as never, "/workspace/file.txt", 0);
+    await setImmediate();
+    f.send("\r");
+    assert.equal((await pending).action, "once");
+  }
+});
+
+test("the outside-sandbox prompt shows the command and defaults to abort", async (t) => {
+  const f = fixture(t);
+  const pending = prompts.promptUnsandboxedRun(f.pi, f.ctx as never, "echo one\necho two", 0);
+  await setImmediate();
+  const lines = f.active[0]!.render(120);
+  assert.deepEqual(lines.slice(1, 4), ["echo one", "echo two", "in /workspace"]);
+  assert.doesNotMatch(lines.at(-1)!, /tab edit/);
+  f.send("\r");
+  assert.equal(await pending, false);
+});
+
 test("arrow keys move the selection", { timeout: 2000 }, async (t) => {
   const f = fixture(t);
   const pending = f.ask("keyboard");
@@ -89,8 +111,10 @@ test("arrow keys move the selection", { timeout: 2000 }, async (t) => {
   const selected = () =>
     f.mounts[0]!.component.render(120).find((line) => line.startsWith(" → ["))!;
   assert.match(selected(), /Allow for this session only/);
+  assert.match(f.active[0]!.render(120).at(-1)!, /tab edit/);
   f.send("\x1b[B");
   assert.match(selected(), /Abort/);
+  assert.doesNotMatch(f.active[0]!.render(120).at(-1)!, /tab edit/);
   f.send("\x1b[B");
   assert.match(selected(), /Allow for this project/);
   f.send("\x1b[A");

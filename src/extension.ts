@@ -43,6 +43,7 @@ import {
   type PermissionRequestHooks,
   promptDomainBlock,
   promptReadBlock,
+  promptUnsandboxedRun,
   showPermissionPrompt,
   promptWriteBlock,
   warnIfAllDomainsAllowed,
@@ -85,7 +86,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function applyChoice(
-    choice: Exclude<PermissionChoice, "abort">,
+    choice: Exclude<PermissionChoice, "abort" | "once">,
     kind: "domain" | "read" | "write",
     value: string,
     cwd: string,
@@ -360,13 +361,43 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     ...localBash,
     label: "bash (sandboxed)",
-    async execute(id, params, signal, onUpdate, ctx) {
+    // FORK(unsandboxed-once): the model may ask to run one command outside the sandbox.
+    description:
+      `${localBash.description} ` +
+      "If a command fails because of sandbox restrictions, you may retry it with " +
+      "dangerouslyDisableSandbox: true. The user must approve each such run.",
+    parameters: Type.Object({
+      ...localBash.parameters.properties,
+      dangerouslyDisableSandbox: Type.Optional(
+        Type.Boolean({
+          description:
+            "Run this command outside the sandbox, after the user approves it. " +
+            "Use only when the sandbox blocked the command.",
+        }),
+      ),
+    }),
+    async execute(id, { dangerouslyDisableSandbox, ...params }, signal, onUpdate, ctx) {
+      // FORK(unsandboxed-once): an approved request runs this one command without the sandbox.
+      const sandboxed = sandboxEnabled && sandboxInitialized;
+      const unsandboxed = sandboxed && dangerouslyDisableSandbox === true;
+      if (
+        unsandboxed &&
+        !(await promptUnsandboxedRun(
+          pi,
+          ctx,
+          params.command,
+          loadConfig(ctx.cwd, projectTrusted).permissionPromptTimeoutSeconds,
+        ))
+      ) {
+        throw new Error("The user did not approve running this command outside the sandbox.");
+      }
+
       const runBash = () => {
         const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted });
         const userShellPath = settings.getShellPath();
         return createBashToolDefinition(ctx.cwd, {
           operations:
-            sandboxEnabled && sandboxInitialized
+            sandboxed && !unsandboxed
               ? createSandboxedBashOps(
                   sandboxManager,
                   userShellPath,
@@ -443,7 +474,13 @@ export default function (pi: ExtensionAPI) {
     if (!config.enabled) return;
     const { projectPath, globalPath } = getConfigPaths(ctx.cwd);
 
-    if (sandboxInitialized && !config.network?.disabled && isToolCallEventType("bash", event)) {
+    if (
+      sandboxInitialized &&
+      !config.network?.disabled &&
+      isToolCallEventType("bash", event) &&
+      // FORK(unsandboxed-once): the unsandboxed-run prompt covers the network too.
+      (event.input as { dangerouslyDisableSandbox?: boolean }).dangerouslyDisableSandbox !== true
+    ) {
       for (const domain of extractDomainsFromCommand(event.input.command)) {
         if (!domainIsAllowed(domain, effectiveDomains(ctx.cwd))) {
           const choice = await promptDomainBlock(
