@@ -113,6 +113,48 @@ test("access tools remain opt-in", async (t) => {
   assert.equal(f.tools.has("sandbox_request_access"), false);
 });
 
+// FORK(allow-once): file guidance belongs to the request, not the saved transcript.
+test("file tools describe single approvals without bash or access tools", async (t) => {
+  const f = await fixture(t, false);
+  const context = f.handlers.get("context_with_system")!;
+  const edit = { name: "edit", description: "Edit a file." };
+  const grep = { name: "grep", description: "Search files." };
+  const messages = [
+    { role: "system", toolsAdded: [edit] },
+    { role: "user", content: "Edit a file." },
+    { role: "system", toolsRemoved: [{ name: "edit" }] },
+    {
+      role: "system",
+      toolsAdded: [
+        { ...edit },
+        { name: "read", description: "Read a file." },
+        { name: "write", description: "Write a file." },
+        grep,
+      ],
+    },
+  ];
+  const original = structuredClone(messages);
+  const request = await context({ messages }, f.ctx);
+  assert.deepEqual(messages, original);
+  const hint = request.messages[0].toolsAdded[0].description.slice(edit.description.length);
+  assert.match(hint, /When the sandbox requires approval, call this tool directly/);
+  assert.match(hint, /single operation without changing sandbox rules/);
+  assert.deepEqual(request.messages.slice(1, 3), messages.slice(1, 3));
+  assert.deepEqual(request.messages[3].toolsAdded, [
+    { name: "edit", description: edit.description + hint },
+    { name: "read", description: "Read a file." + hint },
+    { name: "write", description: "Write a file." + hint },
+    grep,
+  ]);
+  assert.deepEqual(await context(request, f.ctx), request);
+});
+
+test("access requests describe the scope of sandbox rule changes", async (t) => {
+  const f = await fixture(t, true);
+  const request = f.tools.get("sandbox_request_access")!;
+  assert.match(request.description, /session, project, or global sandbox rule/);
+});
+
 test("access tools report effective grants and avoid redundant or forbidden prompts", async (t) => {
   const f = await fixture(t, true);
   const request = (kind: string, target: string) =>

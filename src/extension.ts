@@ -288,8 +288,10 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
       name: "sandbox_request_access",
       label: "Request sandbox access",
+      // FORK(allow-once): distinguish rule changes from approval of a single file operation.
       description:
-        "Request user approval for read or write access to a path, or network access to a domain. " +
+        "Ask the user to add a session, project, or global sandbox rule. " +
+        "Use for repeated read or write access to a path, or network access to a domain. " +
         "Use sandbox_status to inspect current permissions. Already-allowed access does not prompt.",
       parameters: Type.Object({
         kind: Type.Union([Type.Literal("read"), Type.Literal("write"), Type.Literal("domain")]),
@@ -466,6 +468,23 @@ export default function (pi: ExtensionAPI) {
         loadConfig(ctx.cwd, projectTrusted).network?.sshProxy !== false,
       ),
     };
+  });
+
+  // FORK(allow-once): keep file tool descriptions stable across sandbox toggles.
+  const fileApprovalHint =
+    "When the sandbox requires approval, call this tool directly. " +
+    "The user can approve a single operation without changing sandbox rules.";
+  pi.on("context_with_system", ({ messages }) => {
+    const updated = messages.map((message) => {
+      if (message.role !== "system" || !message.toolsAdded) return message;
+      const toolsAdded = message.toolsAdded.map((tool) => {
+        if (!["read", "write", "edit"].includes(tool.name)) return tool;
+        if (tool.description.includes(fileApprovalHint)) return tool;
+        return { ...tool, description: `${tool.description} ${fileApprovalHint}` };
+      });
+      return { ...message, toolsAdded };
+    });
+    return { messages: updated };
   });
 
   pi.on("tool_call", async (event, ctx) => {
